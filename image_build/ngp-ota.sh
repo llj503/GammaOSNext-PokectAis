@@ -131,12 +131,12 @@ while IFS= read -r line; do
             ;;
         reboot=*) rb=${line#reboot=} ;;
         file\|*)
-            rest=${line#file|}
-            rel=${rest%%|*}; rest=${rest#*|}
-            mode=${rest%%|*}; rest=${rest#*|}
-            uid=${rest%%|*}; rest=${rest#*|}
-            gid=${rest%%|*}; rest=${rest#*|}
-            sha=${rest%%|*}
+            # 不能写 ${line#file|} / ${rest%%|*}：mksh 会把 "|" 当模式交替，
+            # 实测解出来的字段全是空的，OTA 直接报 "bad sha256 length:"。
+            # 用 IFS 切分，行为与 shell 无关。
+            IFS='|' read -r _tag rel mode uid gid sha <<EOF
+$line
+EOF
 
             _ok=1
             case "$rel" in
@@ -235,11 +235,10 @@ remount_rw() {
 n=0
 while IFS= read -r line; do
     case "$line" in file\|*) ;; *) continue ;; esac
-    rest=${line#file|}
-    rel=${rest%%|*}; rest=${rest#*|}
-    mode=${rest%%|*}; rest=${rest#*|}
-    uid=${rest%%|*}; rest=${rest#*|}
-    gid=${rest%%|*}
+    # 同校验段：mksh 的 "|" 在 ${var#pat} 里是交替符，必须用 IFS 切。
+    IFS='|' read -r _tag rel mode uid gid sha <<EOF
+$line
+EOF
     src=$PKG/payload/$rel
     dst=/$rel
     dstdir=${dst%/*}

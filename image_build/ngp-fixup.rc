@@ -1,0 +1,35 @@
+# NGP45HT: 修复软键盘不可用（镜像默认禁用了两个输入法包，
+# 且 rg52-ime.sh 强制指向其中启不来的那个）。详见 ngp-fixup.sh。
+
+service ngp_fixup /system/bin/sh /vendor/bin/ngp-fixup.sh
+    class late_start
+    user root
+    group root shell
+    oneshot
+    disabled
+    seclabel u:r:shell:s0
+
+# v46：向导完成后的收尾（HOME / rom_root 交回 LANGOS、兜底补装）。
+# 必须是 init 直接托管的独立 oneshot —— ngp_fixup 是 oneshot，在它里面用
+# "&" 起后台等待任务会被 init 回收（v43 首启补装就是这么被杀的）。
+# 与 ngp_fixup 同时启动、并行执行，不拖慢 ⓪c 显示方向锁定。
+service ngp_postwizard /system/bin/sh /vendor/bin/ngp-fixup.sh --postwizard
+    class late_start
+    user root
+    group root shell
+    oneshot
+    disabled
+    seclabel u:r:shell:s0
+
+on property:sys.boot_completed=1
+    start ngp_fixup
+    start ngp_postwizard
+
+# 性能统计守护进程（帧率来源）：init 直接守护，进程退出自动重启。
+# seclabel 用 shell —— 与 AOSP 的 console 服务同款做法，adb shell 里已实测
+# 该域可以 exec /vendor/bin 下的二进制并调用 dumpsys。
+service ngp_statd /vendor/bin/ngp-statd
+    class late_start
+    user root
+    group root shell
+    seclabel u:r:shell:s0

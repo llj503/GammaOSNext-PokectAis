@@ -38,11 +38,12 @@ case "$PKG" in
 esac
 REBOOT=${OTA_REBOOT:-1}
 
-ALL="ngp-ota.sh ngp-fixup.sh ngp-mousehint.sh rg52-wifi-watchdog-sdio.sh \
-     rg52-wifi-fix.sh ngp-toast.jar ngp-mousehint.rc \
-     LANGOS.apk ngp-ime.apk azahar-nano-setup.sh azahar-official-config.ini \
-     emulators/NetherSX2.apk emulators/Azahar-official-2126.2.apk \
-     emulators/ARMSX2-2.9.2-legacy-armv8.0.apk"
+# 注意：/system 带 shared_blocks，运行时**不能** remount rw（内核
+# "couldn't mount RDWR because of unsupported optional features (4000)"），
+# 所以本包的载荷只能是 vendor/* —— 要改 /system 只能重刷镜像。
+# zstd 因此映射到 /vendor/bin/zstd（/vendor/bin 在 init 与 adb shell 的 PATH 里）。
+ALL="ngp-ota.sh ngp-fixup.sh ngp-fixup.rc ngp-mousehint.sh rg52-wifi-watchdog-sdio.sh \
+     rg52-wifi-fix.sh ngp-toast.jar ngp-mousehint.rc zstd-aarch64-static"
 
 # 载荷名 -> "系统内相对路径 mode uid gid"
 dest_of() {
@@ -55,7 +56,10 @@ dest_of() {
         emulators/ARMSX2-2.9.2-legacy-armv8.0.apk) \
                                         echo "system/etc/ngp/emulators/ARMSX2-2.9.2-legacy-armv8.0.apk 0644 0 0" ;;
         azahar-official-config.ini)     echo "system/etc/ngp/azahar/config.ini 0644 0 0" ;;
+        # 下面两条是 /system 路径，只能进镜像（运行时 /system 只读），OTA 里带上会失败
         azahar-nano-setup.sh)           echo "system/bin/azahar-nano-setup.sh 0755 0 2000" ;;
+        zstd-aarch64-static)            echo "vendor/bin/zstd 0755 0 2000" ;;
+        ngp-fixup.rc)                   echo "vendor/etc/init/ngp-fixup.rc 0644 0 0" ;;
         ngp-fixup.sh)                   echo "vendor/bin/ngp-fixup.sh 0755 0 2000" ;;
         ngp-ota.sh)                     echo "vendor/bin/ngp-ota.sh 0755 0 2000" ;;
         ngp-mousehint.sh)               echo "vendor/bin/ngp-mousehint.sh 0755 0 2000" ;;

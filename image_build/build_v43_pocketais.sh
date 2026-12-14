@@ -35,7 +35,8 @@ HEADROOM_MIB=100
 for f in LANGOS.apk ngp-ime.apk emulators/NetherSX2.apk \
          emulators/Azahar-official-2126.2.apk emulators/ARMSX2-2.9.2-legacy-armv8.0.apk \
          azahar-official-config.ini azahar-nano-setup.sh azahar-seed-daijisho.sh ngp-fixup.sh \
-         ngp-ota.sh ngp-mousehint.sh ngp-mousehint.rc ngp-toast.jar \
+         ngp-fixup.rc ngp-ota.sh ngp-mousehint.sh ngp-mousehint.rc ngp-toast.jar \
+         zstd-aarch64-static apps.list \
          rg52-wifi-watchdog-sdio.sh rg52-wifi-fix.sh; do
     [ -s "$IB/$f" ] || { echo "missing payload: $IB/$f" >&2; exit 1; }
 done
@@ -67,7 +68,8 @@ PAYLOAD_MIB=$(( ($(stat -c %s "$IB/LANGOS.apk") \
                 + $(stat -c %s "$IB/ngp-ime.apk") \
                 + $(stat -c %s "$IB/emulators/NetherSX2.apk") \
                 + $(stat -c %s "$IB/emulators/Azahar-official-2126.2.apk") \
-                + $(stat -c %s "$IB/emulators/ARMSX2-2.9.2-legacy-armv8.0.apk")) / 1048576 \
+                + $(stat -c %s "$IB/emulators/ARMSX2-2.9.2-legacy-armv8.0.apk") \
+                + $(stat -c %s "$IB/zstd-aarch64-static")) / 1048576 \
               + 8 ))
 echo "p4: $(( P4_SEC * ss / 1048576 )) MiB partition, ${FREE_MIB} MiB free, payload ~${PAYLOAD_MIB} MiB"
 if [ "$FREE_MIB" -lt $((PAYLOAD_MIB + HEADROOM_MIB)) ]; then
@@ -138,6 +140,12 @@ put dbg "$IB/azahar-official-config.ini"               /system/etc/ngp/azahar/co
 put dbg "$IB/azahar-nano-setup.sh" /system/bin/azahar-nano-setup.sh 0100755 2000
 put dbg "$IB/azahar-seed-daijisho.sh" /system/bin/azahar-seed-daijisho.sh 0100755 0
 
+# v46：静态 zstd —— setup.sh 的 8 个解包步骤全靠 `zstd -dc`，而镜像里原本
+# 没有这个二进制，导致 RetroArch 核心/配置与示例 ROM 全解不开（假成功）。
+put dbg "$IB/zstd-aarch64-static" /system/bin/zstd 0100755 2000
+# v46：apps.list 去掉 Daijisho 一行，向导/补装链路不再把 HOME 抢回 Daijishō。
+put dbg "$IB/apps.list" /system/etc/gammaos/apps.list 0100644 0
+
 # ---------- 2. p5 vendor: 启动脚本 + Toast ----------
 # /vendor/bin 的脚本沿用 build_v26 的 gid 2000 (shell)。
 put dbg5 "$IB/ngp-fixup.sh"                  /bin/ngp-fixup.sh                  0100755 2000
@@ -149,6 +157,8 @@ put dbg5 "$IB/rg52-wifi-fix.sh"              /bin/rg52-wifi-fix.sh              
 dbg5 "mkdir /etc/ngp"
 put dbg5 "$IB/ngp-toast.jar"       /etc/ngp/ngp-toast.jar       0100644 0
 put dbg5 "$IB/ngp-mousehint.rc"    /etc/init/ngp-mousehint.rc   0100644 0
+# v46：新增 ngp_postwizard 服务（向导完成后交回 HOME / rom_root）。
+put dbg5 "$IB/ngp-fixup.rc"        /etc/init/ngp-fixup.rc       0100644 0
 
 # ---------- 3. 校验 ----------
 echo "== p4 space =="
@@ -162,13 +172,17 @@ for f in /system/app/LANGOS/LANGOS.apk \
          /system/etc/ngp/emulators/ARMSX2-2.9.2-legacy-armv8.0.apk \
          /system/etc/ngp/azahar/config.ini \
          /system/bin/azahar-nano-setup.sh \
-         /system/bin/azahar-seed-daijisho.sh; do
+         /system/bin/azahar-seed-daijisho.sh \
+         /system/bin/zstd \
+         /system/etc/gammaos/apps.list; do
     sz=$(debugfs -R "stat $f" "$P4" 2>/dev/null | sed -n 's/.*Size: \([0-9][0-9]*\).*/\1/p' | head -1)
     printf '%-58s %s bytes\n' "$f" "${sz:-MISSING}"
 done
 # debugfs dump 回临时文件再算 md5，和源文件比。
 for pair in "LANGOS.apk:/system/app/LANGOS/LANGOS.apk" \
             "emulators/NetherSX2.apk:/system/etc/ngp/emulators/NetherSX2.apk" \
+            "zstd-aarch64-static:/system/bin/zstd" \
+            "apps.list:/system/etc/gammaos/apps.list" \
             "azahar-seed-daijisho.sh:/system/bin/azahar-seed-daijisho.sh"; do
     src=${pair%%:*}; dst=${pair#*:}
     rm -f "$tmpx"                       # debugfs dump 不会覆盖已存在的文件
@@ -181,7 +195,7 @@ rm -f "$tmpx"
 echo "== p5 files =="
 for f in /bin/ngp-fixup.sh /bin/ngp-ota.sh /bin/ngp-mousehint.sh \
          /bin/rg52-wifi-watchdog.sh /bin/rg52-wifi-fix.sh \
-         /etc/ngp/ngp-toast.jar /etc/init/ngp-mousehint.rc; do
+         /etc/ngp/ngp-toast.jar /etc/init/ngp-mousehint.rc /etc/init/ngp-fixup.rc; do
     printf '%-40s ' "$f"
     debugfs -R "stat $f" "$P5" 2>/dev/null | sed -n 's/.*Size: \([0-9][0-9]*\).*/\1/p' | head -1
 done

@@ -2,8 +2,11 @@
 
 GammaOS Next（Android 14 / LineageOS 21）在 Pocket AIS（XIFAN NGP45HT，RK3562）上的移植。
 
-当前拼装版本 v43：桌面全面切到 LANGOS 3.7.1，并对齐 NGP45HT v42 的可用修正。
-逐项移植判断见 [docs/v43-pocketais.md](docs/v43-pocketais.md)。
+当前拼装版本 v46：在 v43 的基础上同步 NGP45HT v43→v44r10 的可用部分——
+补回静态 `zstd` 修好「RetroArch 只有壳没有核心」，首启补装改前台同步并加半装自愈，
+恢复首次开机的欢迎向导（语言 / Wi-Fi / 安装进度）。
+逐项移植判断见 [docs/v43-pocketais.md](docs/v43-pocketais.md) 与
+[docs/v46-welcome-wizard.md](docs/v46-welcome-wizard.md)。
 
 ## 已实现
 
@@ -18,15 +21,24 @@ GammaOS Next（Android 14 / LineageOS 21）在 Pocket AIS（XIFAN NGP45HT，RK35
 9. DS：drastic-nano（nano 壳）。
 10. PS2：首装 NetherSX2 / ARMSX2（必须 legacy armv8.0），可正常卸载。
 11. 存储/MTP：保留完整 vendor 媒体库，c2/rockit 正常，MTP 能显示目录。
+12. 首启补装（v46）：`/system/bin/setup.sh` 由开机脚本**前台同步**补跑，跑完复查
+    7 个 app；`/system/bin/zstd`（或 `/vendor/bin/zstd`）在位才能解开
+    `retroarch.tar.zst`（357 MB）与 `roms.tar.zst`（175 MB）。缺 zstd 或半装
+    （APK 在、`files/cores` 空）会删 `/data/setupcompleted` 整包重试，最多两次。
+13. 欢迎向导（v46）：`/data` 为空时把 HOME 让给 LineageSetupWizard，走完语言 /
+    Wi-Fi / 安装进度页后由 `ngp_postwizard` 把 HOME 与 `rom_root` 交回 LANGOS；
+    已首启的机器行为不变。
 
 ## 镜像
 
 已发布的 v24f 镜像仍在 Releases：`pocketAis-GammaOS-20261027-v24f.img.xz` 和
 `SHA256SUMS-v24f.txt`。v43 由本仓库的 `image_build/build_v43_pocketais.sh` 从
 v24f 镜像拼出，已发布 `pocketAis-GammaOS-20261108-v43.img.xz`，校验值见
-`image_build/SHA256SUMS-v43.txt`。
+`image_build/SHA256SUMS-v43.txt`。v46 只改 p4/p5 的少量文件，仍由同一个脚本拼装
+（脚本已包含 zstd / apps.list / ngp-fixup.rc 的注入）。
 
 刷写：xz 解压得到 raw 镜像，用 Rufus 的 DD 模式写入 TF 卡。首次启动 userdata 会重置。
+
 
 首次刷机后：
 
@@ -52,6 +64,17 @@ v43 把 LANGOS 设为 home 后，LineageOS 的 SetupWizard 不会再运行，`ng
 拷进掌机 `/sdcard/OTA/`，重启后开机脚本校验 sha256、替换 `/system` 和
 `/vendor` 里的文件并再次重启。用户数据不动。原理、包格式、制作方法和首次
 安装钩子的步骤见 [docs/local-ota.md](docs/local-ota.md)。
+
+**本机限制（v46 实测）**：
+
+- `/system` 带 `shared_blocks`，运行时**不能** remount rw（内核
+  `couldn't mount RDWR because of unsupported optional features (4000)`），
+  所以 OTA 只能写 `/vendor`；要改 `/system` 只能重刷镜像。
+- `/vendor` 只剩十几 MB，且 ext4 在极低剩余空间下会出现「`df` 说有空间、
+  写文件却是 0 字节」的分配失败。`ngp-ota.sh` 现在会核对写入字节数，
+  短写直接判失败，不再把 0 字节文件当成功。
+- 新增 1.4 MB 的 `zstd` 这类文件建议用 `image_build/deploy-v46-adb.sh`
+  直接 adb 部署（脚本会先做 64 KiB 写测试，空间不可写就停）。
 
 ## 3DS 说明
 
@@ -101,6 +124,19 @@ LANGOS、IME 和三个模拟器 APK 约 152 MiB。Pocket AIS 的 p5 只有 254.7
 还剩 279 MiB）；不动 GPT，也不碰 p5..p9。
 
 逐项理由、实测数据和被跳过的硬件证据见 [docs/v43-pocketais.md](docs/v43-pocketais.md)。
+
+### v46：从 NGP45HT v43 → v44r10 同步
+
+| 项 | 本机处理 |
+| --- | --- |
+| zstd 静态二进制（v43r3） | 移植。新镜像写 `/system/bin`，运行时 OTA 写 `/vendor/bin`（`/system` 只读） |
+| 首启补装改前台同步 + 复查 7 app（v43r2/v43r3） | 移植，并加「半装自愈」（RA cores 空则整包重试，最多 2 次） |
+| 欢迎向导恢复 + `ngp_postwizard`（v43r4） | 移植。`rom_root` 改本机的 `/storage/emulated/0/ROMs` |
+| `apps.list` 去掉 Daijisho | 新增。新镜像直接写；老机器由 `_run_setup()` 在 `/data` 生成过滤副本 |
+| Vita3K+ / PS Vita（v43） | 不移植：固件种子 132 MiB 不在任何仓库，只装 APK 等于空壳 |
+| v44-minimal / 摇杆灯 / HDMI / su 垫片 | 不适用或无效（详见 v46 文档） |
+
+细节、真机取证与两个 OTA 坑见 [docs/v46-welcome-wizard.md](docs/v46-welcome-wizard.md)。
 
 ## 构建
 

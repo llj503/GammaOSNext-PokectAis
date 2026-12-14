@@ -1,3 +1,36 @@
+## Pocket AIS v46（2026-12-14）
+
+把 NGP45HT 从 v43 到 v44r10 的改动里能用在 Pocket AIS 上的部分同步过来。这一版
+修的是一个真实故障：**RetroArch 装了但没有核心**。逐项判断与真机取证见
+`docs/v46-welcome-wizard.md`。
+
+1. **补静态 zstd**：`setup.sh` 的 8 个解包步骤全靠 `zstd -dc`，镜像里原本没有这个
+   二进制，`retroarch.tar.zst`（357 MB）和 `roms.tar.zst`（175 MB）解不开，而
+   `setup.sh` 末尾**无条件**写 `/data/setupcompleted`，于是永远不重试。v46 注入
+   zstd 1.5.7（aarch64 静态，1,453,152 B），并把开机脚本改成「跑完复查 7 个 app，
+   缺一个就删标记整包重试」。
+2. **首启补装改前台同步**：v43 的 ⓪0b 用 `nohup ... &`，`ngp_fixup` 是 oneshot，
+   主线程一退出 init 就回收进程组 —— 实测解包被杀在中途。v46 前台跑完再往下走。
+3. **半装自愈**：`/data/setupcompleted` 在、但 RetroArch 已装且 `files/cores` 为空，
+   自动删标记重跑，最多两次。
+4. **恢复首次开机欢迎向导**：`/data` 为空时把 HOME 让给 LineageSetupWizard，走完
+   语言 / Wi-Fi / 安装进度页；新增 `ngp_postwizard` 独立 oneshot，在向导结束后把
+   HOME 与 `rom_root` 交回 LANGOS，并对「向导缺席 / 安装链没触发」做兜底。
+5. **`apps.list` 去掉 Daijisho**：v43 起桌面固定 LANGOS，`post_daijisho` 会把 HOME
+   抢回 Daijishō。老机器 `/system` 只读，改由开机脚本在 `/data` 生成过滤副本。
+6. **修 OTA 应用器两处**：`${line#file|}` 在 mksh 下会把整行吃掉（报
+   `bad sha256 length:`），改 `IFS='|' read`；`cp` 短写不报错，补尺寸校验。
+   NGP45HT 上游有同样的问题。
+
+本机限制：`/system` 带 `shared_blocks`，运行时不能 remount rw，OTA 只能写
+`/vendor`；`/vendor` 剩余空间极低时 ext4 会出现「`df` 有空间但写 0 字节」的分配
+失败，删掉 16.7 MB 的 `camera/simhei.ttf`（本机无摄像头）后恢复，已备份到
+`/data/ngp/simhei.ttf.bak`。
+
+不移植：Vita3K+（固件种子 132 MiB 不在仓库）、v44-minimal、摇杆灯、HDMI、su 垫片。
+
+---
+
 ## Pocket AIS v43（2026-11-07）
 
 把 NGP45HT 从 v24 到 v42 的改动里能用在 Pocket AIS 上的部分移植过来。两台机器

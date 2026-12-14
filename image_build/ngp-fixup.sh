@@ -37,6 +37,182 @@ TAG=ngp-fixup
 # 只剩约 2 MB，塞不下 146 MB 的模拟器 APK。
 NGP_DIR=/system/etc/ngp
 
+# ---------------------------------------------------------------------------
+# v46：恢复首次开机的欢迎向导（LineageSetupWizard）—— 移植自 NGP45HT v43r4
+#
+# 原厂链路（镜像里完整存在，v24f 及更早走的就是这条）：
+#   开机 device_provisioned=0 → SetupWizard 接管 HOME，显示欢迎/语言/Wi-Fi
+#   → 用户走完 → SetupWizard 设 persist.gammaos.setupwizard_run=1
+#   → init 起 gammaossetupwizard 服务跑 /system/bin/setup.sh（装 apps.list
+#     的 app + 用 zstd 解开核心/配置/ROM），期间向导显示安装进度页
+#   → setup.sh 设 done=1 → SetupWizard 写 provisioning flags → 进桌面。
+#
+# v43 的 ⓪a 在 boot_completed 就把 HOME 抢给 LANGOS 并写死 flags=1，向导判定
+# 「已完成」直接退出，语言和网络只能事后进设置里改。v46 恢复原厂链路：
+#   * 向导活跃时不写 flags、不抢 HOME、不启动 LANGOS、不抢跑 setup.sh；
+#   * 新增 ngp_postwizard 服务（本脚本 --postwizard 分支），在向导完成后把
+#     HOME / rom_root 交回 LANGOS，并对「向导缺席 / 安装链没触发」做兜底；
+#   * ⓪c 显示方向锁定等与向导无关的动作照常执行（向导界面本身会倒转 180°）。
+#
+# 与 NGP45HT 的差异：本机 rom_root 是内置存储 /storage/emulated/0/ROMs（没有
+# EEROMS 卷）；apps.list 已在镜像里去掉 Daijisho 一行（v43 起桌面只留 LANGOS，
+# Daijishō 的 post 钩子会把 home 抢回去）。
+# ---------------------------------------------------------------------------
+_WIZ_PKG=org.lineageos.setupwizard
+_APPS7="com.retroarch.aarch64 com.mixplorer com.aurora.store org.ppsspp.ppsspp com.dsemu.drastic com.flycast.emulator org.mupen64plusae.v3.fzurita"
+
+_setup_missing() {
+    _m=""
+    for _p in $_APPS7; do
+        pm path "$_p" >/dev/null 2>&1 || _m="$_m $_p"
+    done
+    echo "$_m"
+}
+
+# 跑一次 /system/bin/setup.sh（前台同步），并处理两处运行环境差异：
+#
+#   1. zstd 位置。/system 带 shared_blocks，运行时**只读**（内核
+#      "couldn't mount RDWR because of unsupported optional features (4000)"），
+#      所以已经刷过 v43/v45 的机器只能把 zstd 放进 /vendor/bin（OTA 载荷）。
+#      新镜像仍放 /system/bin。这里两个都认，并把所在目录临时前置到 PATH。
+#   2. apps.list 里的 Daijisho。新镜像已删掉那一行；老机器 /system 只读改不了，
+#      就在 /data 生成过滤后的列表 + 以它为 APPS_LIST 的 setup.sh 副本。
+_run_setup() {
+    mkdir -p /data/ngp 2>/dev/null
+    _zdir=""
+    if [ -x /system/bin/zstd ]; then
+        :
+    elif [ -x /vendor/bin/zstd ]; then
+        _zdir=/vendor/bin
+    elif [ -x /data/ngp/bin/zstd ]; then
+        _zdir=/data/ngp/bin
+    fi
+    _RUN=/system/bin/setup.sh
+    _AL=/system/etc/gammaos/apps.list
+    if [ -r "$_AL" ] && grep -q '^Daijisho|' "$_AL" 2>/dev/null; then
+        grep -v '^Daijisho|' "$_AL" > /data/ngp/apps.list 2>/dev/null
+        sed "s|^APPS_LIST=.*|APPS_LIST=/data/ngp/apps.list|" /system/bin/setup.sh > /data/ngp/setup.sh 2>/dev/null
+        chmod 0755 /data/ngp/setup.sh 2>/dev/null
+        if [ -s /data/ngp/apps.list ] \
+           && grep -q '^APPS_LIST=/data/ngp/apps.list$' /data/ngp/setup.sh 2>/dev/null \
+           && /system/bin/sh -n /data/ngp/setup.sh 2>/dev/null; then
+            _RUN=/data/ngp/setup.sh
+            log -t $TAG "gammaos setup: filtered apps.list (Daijisho removed)"
+        else
+            log -t $TAG "gammaos setup: filtered apps.list failed, using system list"
+        fi
+    fi
+    if [ -n "$_zdir" ]; then
+        PATH="$_zdir:$PATH" /system/bin/sh "$_RUN" >/dev/null 2>&1
+    else
+        /system/bin/sh "$_RUN" >/dev/null 2>&1
+    fi
+}
+
+# 后置服务入口：由 /vendor/etc/init/ngp-fixup.rc 的 ngp_postwizard 调用。
+# 必须是 init 直接管的独立服务 —— ngp_fixup 是 oneshot，在里面用 & 起后台
+# 等待任务会被 init 回收（v43 首启补装就是这么丢的：nohup 也挡不住进程组被收）。
+if [ "${1:-}" = "--postwizard" ]; then
+    _PLOG=/data/ngp/welcome-status.log
+    mkdir -p /data/ngp 2>/dev/null
+    echo "$(date) postwizard start" > "$_PLOG" 2>/dev/null
+
+    # ① 等 SetupWizard 走完。user_setup_complete / device_provisioned 由它
+    #    （或 SettingsProvider）写入。最多 10 分钟；缺席/卡死走下面的兜底，
+    #    不让机器停在「无 HOME、设置一闪就退」的状态。
+    _n=0
+    while [ "$_n" -lt 600 ]; do
+        [ "$(settings get secure user_setup_complete 2>/dev/null)" = "1" ] && break
+        [ "$(settings get global device_provisioned 2>/dev/null)" = "1" ] && break
+        sleep 2
+        _n=$((_n + 2))
+    done
+    echo "$(date) wizard wait=${_n}s complete=$(settings get secure user_setup_complete 2>/dev/null)" >> "$_PLOG" 2>/dev/null
+
+    # ② 补 provisioning flags：向导正常跑完时它自己已写；这里只兜底
+    #    「向导没起来 / 超时」，避免 Android 14 的 Settings 一闪就退。
+    if [ "$(settings get global device_provisioned 2>/dev/null)" != "1" ]; then
+        settings put global device_provisioned 1 >/dev/null 2>&1
+        settings put secure user_setup_complete 1 >/dev/null 2>&1
+        settings put secure tv_user_setup_complete 1 >/dev/null 2>&1
+        echo "fallback: provisioning flags set" >> "$_PLOG" 2>/dev/null
+    fi
+
+    # ③ 给原厂安装链一个启动窗口（run=1 由 SetupWizard 设，init 因此起
+    #    gammaossetupwizard），再判需不需要前台补跑 setup.sh。
+    #
+    #    先与 ngp_fixup 串行：非向导路径下 ⓪a-0 会**前台**跑 setup.sh（最长
+    #    数分钟，比如半装自愈），两个 setup.sh 并发 pm install / 解同一批 .zst
+    #    会互相踩。这里等它退出再往下判。
+    _f=0
+    while [ "$_f" -lt 900 ] && [ "$(getprop init.svc.ngp_fixup 2>/dev/null)" = "running" ]; do
+        sleep 2
+        _f=$((_f + 2))
+    done
+    echo "$(date) waited for ngp_fixup ${_f}s" >> "$_PLOG" 2>/dev/null
+    _w=0
+    while [ "$_w" -lt 60 ]; do
+        [ -e /data/setupcompleted ] && break
+        [ "$(getprop persist.gammaos.setupwizard_run 2>/dev/null)" = "1" ] && break
+        [ "$(getprop init.svc.gammaossetupwizard 2>/dev/null)" = "running" ] && break
+        sleep 2
+        _w=$((_w + 2))
+    done
+    if [ "$(getprop init.svc.gammaossetupwizard 2>/dev/null)" = "running" ]; then
+        _m=0
+        while [ "$_m" -lt 900 ] && [ ! -e /data/setupcompleted ]; do
+            sleep 2
+            _m=$((_m + 2))
+        done
+    fi
+    if [ -x /system/bin/setup.sh ] && [ ! -e /data/setupcompleted ] \
+       && ! ps -A 2>/dev/null | grep -q '[s]etup\.sh'; then
+        echo "fallback: running setup.sh" >> "$_PLOG" 2>/dev/null
+        _run_setup
+    fi
+    _AFTER=$(_setup_missing)
+    if [ -z "$_AFTER" ] && [ -e /data/setupcompleted ]; then
+        echo "OK: apps installed" >> "$_PLOG" 2>/dev/null
+    else
+        echo "INCOMPLETE: missing=$_AFTER" >> "$_PLOG" 2>/dev/null
+        [ -e /data/setupcompleted ] && rm -rf /data/setupcompleted 2>/dev/null
+    fi
+
+    # ④ 向导结束后才把桌面交回 LANGOS（向导期间绝不抢 HOME）。
+    if pm path com.retrofront >/dev/null 2>&1; then
+        cmd package set-home-activity --user 0 com.retrofront/.NativeActivity >/dev/null 2>&1
+        appops set com.retrofront MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1
+        echo "home -> com.retrofront/.NativeActivity" >> "$_PLOG" 2>/dev/null
+    fi
+
+    # ⑤ ⑫a：LANGOS 的 rom_root。首次开机要先启动一次 LANGOS 生成
+    #    shared_prefs 再改；向导期间不能启动 LANGOS，挪到这里。
+    _ROM_ROOT=/storage/emulated/0/ROMs
+    _LPREF=/data/user/0/com.retrofront/shared_prefs/retrofront.xml
+    if [ ! -d "$_ROM_ROOT" ]; then
+        mkdir -p "$_ROM_ROOT" 2>/dev/null
+        chown 1023:1023 "$_ROM_ROOT" 2>/dev/null
+        chmod 2770 "$_ROM_ROOT" 2>/dev/null
+    fi
+    if pm path com.retrofront >/dev/null 2>&1 && [ ! -f "$_LPREF" ]; then
+        am start -n com.retrofront/.NativeActivity >/dev/null 2>&1
+        sleep 3
+    fi
+    if [ -f "$_LPREF" ]; then
+        _lu=$(stat -c %u "$_LPREF" 2>/dev/null)
+        _lg=$(stat -c %g "$_LPREF" 2>/dev/null)
+        if ! grep -q "<string name=\"rom_root\">$_ROM_ROOT</string>" "$_LPREF" 2>/dev/null; then
+            sed -i "s#<string name=\"rom_root\">[^<]*</string>#<string name=\"rom_root\">$_ROM_ROOT</string>#" "$_LPREF" 2>/dev/null
+            [ -n "$_lu" ] && chown "$_lu:$_lg" "$_LPREF" 2>/dev/null
+            chmod 660 "$_LPREF" 2>/dev/null
+            am force-stop com.retrofront >/dev/null 2>&1
+            am start -n com.retrofront/.NativeActivity >/dev/null 2>&1
+        fi
+    fi
+    echo "$(date) postwizard done" >> "$_PLOG" 2>/dev/null
+    exit 0
+fi
+
 # 内置输入法：手柄拼音 ngp-pinyin 0.1.1（见 github.com/llj503/ngp-pinyin-ime）。
 # 镜像里放在 /system/app/NgpIme/NgpIme.apk，刷完即存在，不需要用户再装。
 NGP_IME=com.llj.ngpime/.NgpImeService
@@ -84,54 +260,115 @@ if [ -x /vendor/bin/ngp-ota.sh ]; then
     /vendor/bin/ngp-ota.sh
 fi
 
-# ⓪0b 首次开机补装镜像自带的预装应用。
+# v46：判断本次开机是否交给 SetupWizard。
+#   判据：向导包在 + 设备未完成 provision + apps.list 首启还没做过。
+#   已完成首启的机器（/data/setupcompleted 在）一律走原路径，保证 OTA 升级
+#   老机器时行为不变。
+_WIZARD_ACTIVE=0
+if [ "$(settings get global device_provisioned 2>/dev/null)" != "1" ] \
+   && [ ! -e /data/setupcompleted ] \
+   && pm path "$_WIZ_PKG" >/dev/null 2>&1; then
+    _WIZARD_ACTIVE=1
+    log -t $TAG "first boot: SetupWizard owns HOME, defer flags/home/setup.sh to ngp_postwizard"
+fi
+
+# ⓪a-1 修「设置一闪就退」：
+#     LANGOS 抢了 home 后 LineageOS 的 SetupWizard 不再运行，device_provisioned
+#     一直是 0，Android 14 的 SettingsHomepageActivity 会
+#     "Device is not provisioned, exiting Settings" 直接 finish。
+#     只在未 provision 时补，正常走完向导的机器不受影响。
+#
+#     v46：向导活跃时**不能**写，否则 SetupWizard 判定已完成直接退出，
+#     欢迎/语言/Wi-Fi 页就没了；改由 ngp_postwizard 在向导完成后兜底补写。
+if [ "$_WIZARD_ACTIVE" = 0 ] && [ "$(settings get global device_provisioned 2>/dev/null)" != "1" ]; then
+    settings put global device_provisioned 1 >/dev/null 2>&1
+    settings put secure user_setup_complete 1 >/dev/null 2>&1
+    settings put secure tv_user_setup_complete 1 >/dev/null 2>&1
+    log -t $TAG "provisioning flags set (LANGOS home bypasses SetupWizard)"
+fi
+
+# ⓪a-0 首启补装镜像自带的预装应用（原 ⓪0b，v46 改成前台同步）。
 #
 # 整卡刷机后 /data 是空的，GammaOS 原本靠 /system/bin/setup.sh 在首启时装
 # RetroArch、MiXplorer、Aurora、PPSSPP、DraStic、Flycast、M64Plus。它的触发
 # 条件写在 init.rc 里：
 #   on property:sys.boot_completed=1 && property:persist.gammaos.setupwizard_run=1
-# 而这个属性由 SetupWizard/Nano 的首启流程写入。本机 LANGOS 接管桌面，下面
-# ⓪a 又把设备直接标记为已 provision，SetupWizard 不会走完 —— 结果 setup.sh
-# 一次都不跑，/system/etc 里 183 MB 的 RetroArch APK 和 357 MB 资源包永远
-# 躺着，用户看到的就是"系统里没有 RetroArch"（实测 v43 整卡刷机后就是如此：
-# persist.gammaos.setupwizard_run=0、setupwizard_done=0、/data/setupcompleted
-# 不存在）。
+# 而这个属性由 SetupWizard 的首启流程写入。LANGOS 接管桌面（或向导没跑完）时
+# setup.sh 一次都不跑，/system/etc 里 183 MB 的 RetroArch APK 和 357 MB 资源包
+# 永远躺着，用户看到的就是「系统里没有 RetroArch」。
 #
-# 这里补一次：复制 setup.sh，把 APPS_LIST 指向过滤掉 Daijisho 的列表（Daijisho
-# 的 post 钩子会把 home 抢回去），并强制 FRESH_SETUP=0，免得它解包默认 ROM
-# 覆盖用户数据。后台跑，不阻塞下面各段开机修正；setup.sh 成功后会自己创建
-# /data/setupcompleted，之后开机就不再执行。
-#
-# 最多补三次：坏卡上反复解 1.3 GB 会拖垮开机，留三次重试足够了。
-RESTORE_DIR=/data/ngp
-mkdir -p "$RESTORE_DIR" 2>/dev/null
-RA_ATT=$RESTORE_DIR/setup-restore.attempts
-_ra_n=0
-[ -f "$RA_ATT" ] && _ra_n=$(cat "$RA_ATT" 2>/dev/null)
-case "$_ra_n" in ''|*[!0-9]*) _ra_n=0 ;; esac
-if [ ! -e /data/setupcompleted ] \
-   && [ "$_ra_n" -lt 3 ] \
-   && [ -x /system/bin/setup.sh ] \
-   && [ -f /system/etc/gammaos/apps.list ] \
-   && [ "$(getprop persist.gammaos.setupwizard_run 2>/dev/null)" != "1" ] \
-   && [ "$(getprop persist.gammaos.setupwizard_done 2>/dev/null)" != "1" ] \
-   && ! ps -A 2>/dev/null | grep -q '[s]etup\.sh'; then
-    RA_LIST=$RESTORE_DIR/apps-restore.list
-    RA_SCRIPT=$RESTORE_DIR/setup-restore.sh
-    grep -v '^Daijisho|' /system/etc/gammaos/apps.list > "$RA_LIST" 2>/dev/null
-    sed -e "s|^APPS_LIST=.*|APPS_LIST=$RA_LIST|" \
-        -e 's|^FRESH_SETUP=1$|FRESH_SETUP=0|' \
-        /system/bin/setup.sh > "$RA_SCRIPT" 2>/dev/null
-    if [ -s "$RA_LIST" ] && [ -s "$RA_SCRIPT" ] \
-       && grep -q "^APPS_LIST=$RA_LIST$" "$RA_SCRIPT" 2>/dev/null \
-       && grep -q '^FRESH_SETUP=0$' "$RA_SCRIPT" 2>/dev/null \
-       && sh -n "$RA_SCRIPT" 2>/dev/null; then
-        chmod 0755 "$RA_SCRIPT" 2>/dev/null
-        echo $((_ra_n + 1)) > "$RA_ATT" 2>/dev/null
-        log -t $TAG "first boot: installing bundled apps (attempt $((_ra_n + 1)))"
-        nohup sh "$RA_SCRIPT" >/dev/null 2>&1 &
+# v46 的两个关键修正（都来自 NGP45HT v43r2/v43r3 的实测）：
+#   1. **前台同步**执行，绝不能放后台：ngp_fixup 是 oneshot，主线程一退出
+#      init 就回收整个进程组，nohup 也挡不住。v43 的后台版本实测把 setup.sh
+#      杀在解包中途 —— APK 装上了、retroarch.tar.zst 没解开，RetroArch 是个
+#      没有核心的空壳（本机实测 files/cores 空、/sdcard/ROMs 空）。
+#   2. setup.sh 的 8 个解包步骤全靠 zstd -dc，而镜像里没有 zstd 二进制。
+#      v46 把静态 aarch64 zstd 注入 /system/bin（见 image_build/zstd-aarch64-static）。
+#      另外 setup.sh 末尾**无条件** mkdir /data/setupcompleted，解包全失败也会
+#      写标记 —— 所以跑完必须复查，没齐就删标记，让下次开机整包重试。
+_SETUP_LOG=/data/data/org.lineageos.setupwizard/files/gammaos_setup.log
+_STATUS=/data/ngp/setup-status.log
+_RA_CORES=/storage/emulated/0/Android/data/com.retroarch.aarch64/files/cores
+_REPAIR_ATT=/data/ngp/setup-repair.attempts
+# v46：向导活跃时交给原厂链路（SetupWizard → run=1 → init 起 setup.sh），
+# 这里绝不同时跑，避免两个 setup.sh 并发 pm install / 解同一批 .zst。
+if [ "$_WIZARD_ACTIVE" = 0 ] && [ -x /system/bin/setup.sh ]; then
+    _need=0
+    if [ ! -e /data/setupcompleted ]; then
+        _need=1
+    elif pm path com.retroarch.aarch64 >/dev/null 2>&1; then
+        # 半装自愈：APK 在、但 RA 的 cores 目录是空的 —— 说明上一轮解包被打断
+        # 或 zstd 缺失。删标记整包重跑，最多两次，避免坏卡上反复解 530 MB。
+        _nc=$(ls "$_RA_CORES" 2>/dev/null | wc -l | tr -d ' ')
+        case "${_nc:-0}" in ''|*[!0-9]*) _nc=0 ;; esac
+        if [ "$_nc" -eq 0 ]; then
+            _rn=0
+            [ -f "$_REPAIR_ATT" ] && _rn=$(cat "$_REPAIR_ATT" 2>/dev/null)
+            case "$_rn" in ''|*[!0-9]*) _rn=0 ;; esac
+            if [ "$_rn" -lt 2 ]; then
+                _need=1
+                echo $((_rn + 1)) > "$_REPAIR_ATT" 2>/dev/null
+                rm -rf /data/setupcompleted 2>/dev/null
+                log -t $TAG "gammaos setup: half-installed (empty RA cores), repair attempt $((_rn + 1))"
+            else
+                log -t $TAG "gammaos setup: RA cores still empty after $_rn repairs, giving up"
+            fi
+        fi
+    fi
+    if [ "$_need" = 1 ]; then
+        mkdir -p /data/ngp 2>/dev/null
+        echo "$(date) start: apps.list first-boot setup" > "$_STATUS" 2>/dev/null
+        if ! [ -x /system/bin/zstd ] && ! [ -x /vendor/bin/zstd ] \
+           && ! [ -x /data/ngp/bin/zstd ] && ! command -v zstd >/dev/null 2>&1; then
+            log -t $TAG "gammaos setup: FATAL zstd missing, .zst extraction will fail"
+            echo "FATAL: zstd missing" >> "$_STATUS" 2>/dev/null
+        fi
+        if [ "$(getprop init.svc.gammaossetupwizard 2>/dev/null)" = "running" ]; then
+            log -t $TAG "gammaos setup: upstream service already running, waiting"
+            _n=0
+            while [ "$_n" -lt 600 ] && [ ! -e /data/setupcompleted ]; do
+                sleep 2
+                _n=$((_n + 2))
+            done
+        else
+            log -t $TAG "gammaos setup: running setup.sh (apps.list, foreground)"
+            _run_setup
+            log -t $TAG "gammaos setup: rc=$? completed=$([ -e /data/setupcompleted ] && echo yes || echo no)"
+        fi
+        _AFTER=$(_setup_missing)
+        if [ -z "$_AFTER" ] && [ -e /data/setupcompleted ]; then
+            log -t $TAG "gammaos setup: OK (all apps.list apps installed)"
+            echo "OK: apps installed" >> "$_STATUS" 2>/dev/null
+        else
+            log -t $TAG "gammaos setup: INCOMPLETE missing=$_AFTER, clearing marker for retry"
+            echo "INCOMPLETE: missing=$_AFTER" >> "$_STATUS" 2>/dev/null
+            [ -e /data/setupcompleted ] && rm -rf /data/setupcompleted 2>/dev/null
+        fi
+        [ -f "$_SETUP_LOG" ] && log -t $TAG "gammaos setup log: $_SETUP_LOG"
     else
-        log -t $TAG "first boot: restore script generation failed"
+        # 已完成首启的机器只做观测，不干预：用户主动卸载 app 不该被强制装回来。
+        _AFTER=$(_setup_missing)
+        [ -n "$_AFTER" ] && log -t $TAG "gammaos setup: completed machine missing=$_AFTER (user action, left alone)"
     fi
 fi
 
@@ -142,32 +379,23 @@ fi
 # 就退出，等于没人兜底，home 偏好一丢就停在选择框。这里每次开机都显式指定
 # 一次（幂等，成本一条 cmd）。
 # 注意：必须确认包存在再设，指向不存在的组件会让 home 永久解析失败。
-if pm path com.retrofront >/dev/null 2>&1; then
+# v46：向导活跃时不设 HOME —— 抢了 HOME 会让 SetupWizard 不显示。
+# 由 ngp_postwizard 在向导完成后设回 LANGOS。
+if [ "$_WIZARD_ACTIVE" = 0 ] && pm path com.retrofront >/dev/null 2>&1; then
     cmd package set-home-activity --user 0 com.retrofront/.NativeActivity >/dev/null 2>&1
     log -t $TAG "home -> com.retrofront/.NativeActivity"
 
     # MANAGE_EXTERNAL_STORAGE 是 LANGOS 扫 ROM 目录用的。
     # 内置到 /system/app 后它仍需要这条授权，否则读不到存储。
     appops set com.retrofront MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1
-
-    # LANGOS 抢了 home 之后，LineageOS 的 SetupWizard 不会再跑。不补这几个标志，
-    # Android 14 的 SettingsHomepageActivity 会以 "Device is not provisioned"
-    # 直接 finish —— 实测点「设置」一闪就回桌面，日志：
-    #   E SettingsHomepageActivity: Device is not provisioned, exiting Settings
-    # 这里只在未 provision 时补，正常走完向导的机器不受影响。
-    if [ "$(settings get global device_provisioned 2>/dev/null)" != "1" ]; then
-        settings put global device_provisioned 1 >/dev/null 2>&1
-        settings put secure user_setup_complete 1 >/dev/null 2>&1
-        settings put secure tv_user_setup_complete 1 >/dev/null 2>&1
-        log -t $TAG "provisioning flags set (setup wizard bypassed by LANGOS home)"
-    fi
 fi
 
 # ⓪a-2 存储竞态：LANGOS 作为桌面会比 vold 先起，那时存储卷还没挂上，
 #   它读不到上次记下的 rom_root 就直接拉起 SAF 目录选择框（开机必现）。
 #   等 public 卷挂载完成后，如果前台仍是 documentsui 的选择页，重启一次
 #   LANGOS —— 实测重启后直接进游戏库，不再弹框。
-if pm path com.retrofront >/dev/null 2>&1; then
+# v46：向导活跃时不做（LANGOS 还没接管桌面，重启它只会把向导顶掉）。
+if [ "$_WIZARD_ACTIVE" = 0 ] && pm path com.retrofront >/dev/null 2>&1; then
     _i=0
     while [ "$_i" -lt 15 ]; do
         sm list-volumes all 2>/dev/null | grep -q 'public:.*mounted' && break
@@ -578,17 +806,20 @@ fi
 # （FC 536、SFC 280、GB 120…）当成游戏库显示，日志：
 #   D VagaRetro: TF card not accessible, using mock data
 # 空目录走正常扫描，结果是 0 平台 0 款，这才是没装 ROM 该有的样子。
+#
+# v46：向导活跃时整段跳过 —— 向导期间不能启动 LANGOS（会抢前台顶掉向导），
+# 也就生成不了 shared_prefs；改由 ngp_postwizard 在向导结束后补。
 ROM_ROOT=/storage/emulated/0/ROMs
 LPREF=/data/user/0/com.retrofront/shared_prefs/retrofront.xml
 _restart_langos=0
-if [ ! -d "$ROM_ROOT" ]; then
+if [ "$_WIZARD_ACTIVE" = 0 ] && [ ! -d "$ROM_ROOT" ]; then
     mkdir -p "$ROM_ROOT" 2>/dev/null
     chown 1023:1023 "$ROM_ROOT" 2>/dev/null
     chmod 2770 "$ROM_ROOT" 2>/dev/null
     _restart_langos=1
     log -t $TAG "langos: created $ROM_ROOT (missing root would show built-in mock data)"
 fi
-if pm path com.retrofront >/dev/null 2>&1; then
+if [ "$_WIZARD_ACTIVE" = 0 ] && pm path com.retrofront >/dev/null 2>&1; then
     if [ ! -f "$LPREF" ]; then
         am start -n com.retrofront/.NativeActivity >/dev/null 2>&1
         sleep 3

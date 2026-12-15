@@ -1,0 +1,2 @@
+07cb01f0f5b979c154d5308b8948c0cde753f63fe5a98f3332ce1ffd0b53faa9  pocketAis-GammaOS-20261215-v46-minimal.img
+9901bf4e64200a0fde806cf26c89be2ea5d10c4be0f7b56ea35dfe636b2f6f4a  pocketAis-GammaOS-20261215-v46-minimal.img.xz

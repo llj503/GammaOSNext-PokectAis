@@ -159,3 +159,44 @@ adb shell cat /data/ngp/welcome-status.log    # postwizard 记录
    替换；zstd 这类 1.4 MB 的新增文件要么进镜像，要么手工 adb 部署。
 3. 向导是否真的显示、手柄能否操作语言 / Wi-Fi 页，需要一次「清数据首启」才能
    确认；本次只在已首启的机器上验证了「不干扰」路径。
+
+## 九、真机复盘（2026-12-15）
+
+### 1. 卡死不是 vendor 坏了
+
+「重启卡 LOGO」的两次取证都指向 `setup.sh` 本身：
+
+| 检查 | 结果 |
+| --- | --- |
+| `/vendor` `e2fsck -fn` | 干净，无双重分配 |
+| 与官方 v45 镜像逐块比对 | 只差 `ngp-fixup.sh` / `ngp-ota.sh` / `zstd` / `ngp-fixup.rc` 四个文件 |
+| v46 rc + 脚本单独重启 | `init.svc.ngp_fixup` / `ngp_postwizard` 都起来，trace 完整走完 132 s |
+| 跑 `setup.sh` 解 530 MB | 10 分钟以上 adb shell 无响应，load 5.7；`/data` 只涨了 500 MB（= setup.sh 自建的 512 MB swap） |
+
+`setup.sh` 的 512 MB 临时 swap 是给 ~1 GB 机器（TrimUI Brick）设计的。本机 2 GB RAM
+不需要它，而在 TF 卡上 `fallocate + swapon` 会把系统拖成十几分钟假死。
+
+`_run_setup()` 现在生成 `/data/ngp/setup.sh` 副本时把 swap 那段改成 `if false; then`，
+并用 `nice -n 5` 跑；实测补丁命中（原 536 行 `fallocate` → `if false`）。
+
+### 2. RA 核心到底在哪
+
+一直查错目录了：`retroarch.tar.zst` 解到 **app 私有目录** `/data/data/com.retroarch.aarch64/`
+（1.1 GB，含 `cores/` 152 个核心），不是 FUSE 映射 `/sdcard/Android/data/.../files`
+（那里只有 `retroarch.cfg` + `zh-CN.ttf`）。半装判据已改成查 `/data/data/com.retroarch.aarch64/cores`。
+
+### 3. 补装策略
+
+| 情况 | 行为 |
+| --- | --- |
+| `/data/setupcompleted` 不存在（全新刷机 / 用户删了标记） | 照跑 `setup.sh`（`_run_setup`，无 swap） |
+| 标记在、但 RA cores 空（半装） | **不自动重跑**；写提示到 `/data/ngp/setup-status.log`，要重跑就 `touch /data/ngp/force-setup-repair` 再重启 |
+
+### 4. 当前真机状态（验证通过）
+
+| 项 | 状态 |
+| --- | --- |
+| RetroArch 核心 | `/data/data/com.retroarch.aarch64/cores` 152 个 |
+| 示例 ROM | `/sdcard/ROMs` 平台目录齐全（3do / adam / amiga …） |
+| 7 个 app | 全装，`/data/setupcompleted` 在 |
+| 启动链 | `ngp_fixup` + `ngp_postwizard` 正常收尾，HOME = `com.retrofront/.NativeActivity` |

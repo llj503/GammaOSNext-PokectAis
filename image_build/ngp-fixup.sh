@@ -32,6 +32,16 @@
 
 TAG=ngp-fixup
 
+# v46 诊断：把进入点和关键阶段写盘。
+# logcat 不持久，设备卡在启动阶段时拿不到；这个文件在 /data 上，取卡就能读。
+_TRACE=/data/ngp/boot-trace.log
+_trace() {
+    mkdir -p /data/ngp 2>/dev/null
+    echo "$(date '+%F %T') [$1] $2" >> "$_TRACE" 2>/dev/null
+}
+mkdir -p /data/ngp 2>/dev/null
+_trace enter "arg=${1:-none} pid=$$"
+
 # 大 APK 与配置放在 p4 system 的 /system/etc/ngp（v43 把 p4 扩了 256 MiB）。
 # 不能照抄 NGP45HT 放 /vendor/etc/ngp：本机 p5 vendor 只有 254.7 MiB 且已用满，
 # 只剩约 2 MB，塞不下 146 MB 的模拟器 APK。
@@ -87,25 +97,31 @@ _run_setup() {
     elif [ -x /data/ngp/bin/zstd ]; then
         _zdir=/data/ngp/bin
     fi
-    _RUN=/system/bin/setup.sh
-    _AL=/system/etc/gammaos/apps.list
-    if [ -r "$_AL" ] && grep -q '^Daijisho|' "$_AL" 2>/dev/null; then
-        grep -v '^Daijisho|' "$_AL" > /data/ngp/apps.list 2>/dev/null
-        sed "s|^APPS_LIST=.*|APPS_LIST=/data/ngp/apps.list|" /system/bin/setup.sh > /data/ngp/setup.sh 2>/dev/null
-        chmod 0755 /data/ngp/setup.sh 2>/dev/null
-        if [ -s /data/ngp/apps.list ] \
-           && grep -q '^APPS_LIST=/data/ngp/apps.list$' /data/ngp/setup.sh 2>/dev/null \
-           && /system/bin/sh -n /data/ngp/setup.sh 2>/dev/null; then
-            _RUN=/data/ngp/setup.sh
-            log -t $TAG "gammaos setup: filtered apps.list (Daijisho removed)"
-        else
-            log -t $TAG "gammaos setup: filtered apps.list failed, using system list"
-        fi
+    # 一律生成 /data 副本再跑，两处改动都靠它：
+    #   1. APPS_LIST 去掉 Daijisho（老机器 /system 只读改不了 apps.list）；
+    #   2. 关掉 setup.sh 自带的 512 MB 临时 swap —— 它是给 ~1 GB 机器（TrimUI Brick）
+    #      设计的，本机 2 GB RAM 用不上，而在这张 TF 卡上 fallocate+swapon 会把
+    #      系统拖成十几分钟无响应（2026-12-15 实测：load 5.7、adb shell 卡死）。
+    #      把 fallocate 那行改成 false，走它自己的 "fallocate failed" 分支即可。
+    sed -e "s|^APPS_LIST=.*|APPS_LIST=/data/ngp/apps.list|" \
+        -e 's|^        if fallocate -l "${SETUP_SWAP_MB}M" "$SETUP_SWAP" 2>/dev/null; then$|        if false; then|' \
+        /system/bin/setup.sh > /data/ngp/setup.sh 2>/dev/null
+    chmod 0755 /data/ngp/setup.sh 2>/dev/null
+    if [ -r /system/etc/gammaos/apps.list ]; then
+        grep -v '^Daijisho|' /system/etc/gammaos/apps.list > /data/ngp/apps.list 2>/dev/null
     fi
+    _RUN=/data/ngp/setup.sh
+    if [ ! -s /data/ngp/apps.list ] \
+       || ! grep -q '^APPS_LIST=/data/ngp/apps.list$' /data/ngp/setup.sh 2>/dev/null \
+       || ! /system/bin/sh -n /data/ngp/setup.sh 2>/dev/null; then
+        _RUN=/system/bin/setup.sh
+        log -t $TAG "gammaos setup: patch failed, running system setup.sh as-is"
+    fi
+    log -t $TAG "gammaos setup: running $_RUN (foreground, swap disabled)"
     if [ -n "$_zdir" ]; then
-        PATH="$_zdir:$PATH" /system/bin/sh "$_RUN" >/dev/null 2>&1
+        PATH="$_zdir:$PATH" nice -n 5 /system/bin/sh "$_RUN" >/dev/null 2>&1
     else
-        /system/bin/sh "$_RUN" >/dev/null 2>&1
+        nice -n 5 /system/bin/sh "$_RUN" >/dev/null 2>&1
     fi
 }
 
@@ -251,6 +267,7 @@ if [ -z "$IME_ID" ]; then
     fi
 fi
 
+_trace main "ime=$IME_ID"
 log -t $TAG "start"
 
 # ⓪0 本地 OTA：/sdcard/OTA/update-* 有包就先应用（见 docs/local-ota.md）。
@@ -259,6 +276,7 @@ log -t $TAG "start"
 if [ -x /vendor/bin/ngp-ota.sh ]; then
     /vendor/bin/ngp-ota.sh
 fi
+_trace ota-done "rc=$?"
 
 # v46：判断本次开机是否交给 SetupWizard。
 #   判据：向导包在 + 设备未完成 provision + apps.list 首启还没做过。
@@ -271,6 +289,7 @@ if [ "$(settings get global device_provisioned 2>/dev/null)" != "1" ] \
     _WIZARD_ACTIVE=1
     log -t $TAG "first boot: SetupWizard owns HOME, defer flags/home/setup.sh to ngp_postwizard"
 fi
+_trace wizard "active=$_WIZARD_ACTIVE"
 
 # ⓪a-1 修「设置一闪就退」：
 #     LANGOS 抢了 home 后 LineageOS 的 SetupWizard 不再运行，device_provisioned
@@ -308,8 +327,8 @@ fi
 #      写标记 —— 所以跑完必须复查，没齐就删标记，让下次开机整包重试。
 _SETUP_LOG=/data/data/org.lineageos.setupwizard/files/gammaos_setup.log
 _STATUS=/data/ngp/setup-status.log
-_RA_CORES=/storage/emulated/0/Android/data/com.retroarch.aarch64/files/cores
-_REPAIR_ATT=/data/ngp/setup-repair.attempts
+# 核心在 app 私有目录，不在 /sdcard/Android/data（那是 FUSE 映射，只有 cfg/ttf）。
+_RA_CORES=/data/data/com.retroarch.aarch64/cores
 # v46：向导活跃时交给原厂链路（SetupWizard → run=1 → init 起 setup.sh），
 # 这里绝不同时跑，避免两个 setup.sh 并发 pm install / 解同一批 .zst。
 if [ "$_WIZARD_ACTIVE" = 0 ] && [ -x /system/bin/setup.sh ]; then
@@ -317,21 +336,20 @@ if [ "$_WIZARD_ACTIVE" = 0 ] && [ -x /system/bin/setup.sh ]; then
     if [ ! -e /data/setupcompleted ]; then
         _need=1
     elif pm path com.retroarch.aarch64 >/dev/null 2>&1; then
-        # 半装自愈：APK 在、但 RA 的 cores 目录是空的 —— 说明上一轮解包被打断
-        # 或 zstd 缺失。删标记整包重跑，最多两次，避免坏卡上反复解 530 MB。
+        # 半装（APK 在、RA cores 空）**不再自动重跑**：2026-12-15 实测 setup.sh
+        # 解 530 MB 时整机十几分钟无响应（512 MB swap + TF 卡 I/O），开机自愈
+        # 会让人以为机器变砖。只记录提示；要重跑就显式建 /data/ngp/force-setup-repair。
         _nc=$(ls "$_RA_CORES" 2>/dev/null | wc -l | tr -d ' ')
         case "${_nc:-0}" in ''|*[!0-9]*) _nc=0 ;; esac
         if [ "$_nc" -eq 0 ]; then
-            _rn=0
-            [ -f "$_REPAIR_ATT" ] && _rn=$(cat "$_REPAIR_ATT" 2>/dev/null)
-            case "$_rn" in ''|*[!0-9]*) _rn=0 ;; esac
-            if [ "$_rn" -lt 2 ]; then
+            if [ -e /data/ngp/force-setup-repair ]; then
                 _need=1
-                echo $((_rn + 1)) > "$_REPAIR_ATT" 2>/dev/null
                 rm -rf /data/setupcompleted 2>/dev/null
-                log -t $TAG "gammaos setup: half-installed (empty RA cores), repair attempt $((_rn + 1))"
+                log -t $TAG "gammaos setup: force-setup-repair, re-running setup.sh"
+                echo "$(date) force-setup-repair" > "$_STATUS" 2>/dev/null
             else
-                log -t $TAG "gammaos setup: RA cores still empty after $_rn repairs, giving up"
+                log -t $TAG "gammaos setup: RA cores empty; to repair run: touch /data/ngp/force-setup-repair && reboot"
+                echo "$(date) half-installed (no RA cores). touch /data/ngp/force-setup-repair to re-run setup.sh" >> "$_STATUS" 2>/dev/null
             fi
         fi
     fi
@@ -1083,4 +1101,5 @@ if [ -f /data/ngp/disable-internal-3ds ]; then
     fi
 fi
 
+_trace end "done"
 log -t $TAG "done"
